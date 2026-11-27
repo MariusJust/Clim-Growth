@@ -75,15 +75,30 @@ plt.rcParams.update({"font.size": 13, "axes.titlesize": 14, "axes.labelsize": 13
                      "xtick.labelsize": 12, "ytick.labelsize": 12,
                      "legend.fontsize": 12})
 
-ROOT = Path(__file__).resolve().parents[1]
+def _repo_root():
+    for q in Path(__file__).resolve().parents:
+        if (q / "config" / "config.yaml").exists():
+            return q
+    raise SystemExit("repo root not found: no config/config.yaml above this file")
+
+
+ROOT = _repo_root()
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "scripts" / "archive"))
 from hdf5_min import read_weights                                   # noqa: E402
 
 CMIP = ROOT / "data/projections/cmip6"
-BOOT = ROOT / "reproduction/weights/2026-08-29_20-56-38_global_IC_bootstrap"
-PEST = ROOT / ("reproduction/weights/2026-08-27_11-01-35_global_IC_country_trends"
+BOOT = ROOT / "runs/bootstrap/2026-08-29_20-56-38global_IC"
+PEST = ROOT / ("runs/estimation/2026-08-27_11-01-35_global_IC_country_trends"
                "/parameters/(2,).weights.h5")
-OUT = ROOT / "paper/Figures/Projections"
+def _figures_dir():
+    for q in (ROOT / "paper", ROOT.parent / "Paper", ROOT.parent / "paper"):
+        if (q / "Figures").is_dir():
+            return q / "Figures"
+    raise SystemExit("no Figures directory found beside or inside the repo root")
+
+
+OUT = _figures_dir() / "Projections"
 
 YEARS = list(range(2024, 2101))
 BASE0, BASE1 = 2015, 2024
@@ -92,6 +107,11 @@ MT, ST, MP, SP = 20.3801, 7.2308, 1281.5723, 833.7378
 ISO_FIX = {"COD": "ZAR", "ROU": "ROM"}
 REGIONS = {142: "Asia", 150: "Europe", 2: "Africa", 19: "Americas", 9: "Oceania"}
 ORDER = ["Africa", "Asia", "Americas", "Europe", "Oceania"]
+
+# Set by main(). GROUPED is None for the global model, else "regional"/"income";
+# GBOOT is the grouped bootstrap directory.
+GROUPED = None
+GBOOT = None
 PANELS = ["Global", "Europe", "Africa", "Asia", "Americas", "Oceania"]
 QB = ["T", "T2", "Pm", "Pm2"]
 QL = ["T", "T2", "Pm", "Pm2", "TP", "T2P", "TP2", "T2P2"]
@@ -174,6 +194,28 @@ def ipolate(df, years):
             vb = pd.to_numeric(df[cols[b]], errors="coerce")
             out[:, i] = va + (vb - va) * (y - a) / (b - a)
     return pd.DataFrame(out, columns=[str(y) for y in years]).assign(Region=df["Region"].values)
+
+
+def group_map(kind):
+    """country -> group label, frozen at the baseline decade.
+
+    Region membership is fixed. Income membership is not: prepare_data splits at
+    the median of GDP per capita pooled over all country-years, so a country
+    crosses the line as it grows. Freezing it at the baseline keeps a country on
+    one response surface for the whole projection; letting it migrate makes the
+    damage function jump the year it crosses, which is an artefact of binning a
+    continuous variable. The threshold is still the pooled median used in
+    estimation, so the groups mean what they meant there.
+    """
+    d = pd.read_excel(ROOT / "data/MainData.xlsx")
+    d = d[d.Year <= BASE1]
+    if kind == "regional":
+        reg = d.dropna(subset=["RegionCode"]).groupby("CountryCode").RegionCode.first()
+        return reg.map(REGIONS).dropna().to_dict()
+    g = d[["CountryCode", "Year", "GDPCap"]].dropna(subset=["GDPCap"])
+    thr = float(g.GDPCap.median())
+    base = g[g.Year.between(BASE0, BASE1)].groupby("CountryCode").GDPCap.mean()
+    return {c: ("High" if v >= thr else "Low") for c, v in base.items()}
 
 
 def load_panel():
@@ -309,11 +351,27 @@ def run_scenario(sid):
     res = {a: {p: project(f(paths[p]), gdp0, G, W, masks) for p in paths}
            for a, f in arms.items()}
 
-    S = np.load(BOOT / "bootstrap_surfaces.npy")[:, 0].astype(float)
-    zz = np.load(BOOT / "bootstrap_bands.npz", allow_pickle=True)
+    src = GBOOT if GROUPED else BOOT
+    S = np.load(src / "bootstrap_surfaces.npy")[:, 0].astype(float)
+    zz = np.load(src / "bootstrap_bands.npz", allow_pickle=True)
     Tg, Pg = zz["T"][0, :], zz["P"][:, 0]
     pj0, pj1, pw0, pw1 = interp_weights(P0, Pg)
-    rows = S[:, pj0, :] * pw0[None, :, None] + S[:, pj1, :] * pw1[None, :, None]
+    if GROUPED:
+        # S is (B, G, nP, nT). Give every country its own group's surface within
+        # the same draw, so the draws stay coupled across groups and the world
+        # aggregate carries the dependence the bootstrap actually generated.
+        labels = [str(x) for x in zz["groups"]]
+        gmap = group_map(GROUPED)
+        missing = sorted({c for c in iso if gmap.get(c) not in labels})
+        if missing:
+            raise SystemExit(f"{len(missing)} countries have no {GROUPED} group: {missing[:8]}")
+        gidx = np.array([labels.index(gmap[c]) for c in iso])
+        rows = (S[:, gidx, pj0, :] * pw0[None, :, None]
+                + S[:, gidx, pj1, :] * pw1[None, :, None])
+        print(f"grouped bootstrap: {GROUPED}, groups {labels}, "
+              + ", ".join(f"{l}:{int((gidx == i).sum())}" for i, l in enumerate(labels)))
+    else:
+        rows = S[:, pj0, :] * pw0[None, :, None] + S[:, pj1, :] * pw1[None, :, None]
     cidx = np.arange(len(iso))[:, None]
 
     def on_T(T):
@@ -437,6 +495,17 @@ def run_scenario(sid):
                     burke_agg=res["Burke"]["ensemble"]["agg"][0],
                     burke_agg_draws=bs["Burke"]["agg"],
                     paired=PAIRED)
+
+    # The draws were previously discarded once the figures were drawn, so the
+    # 2100 distribution could not be re-examined without recomputing it.
+    stem = f"projections_draws_{sid}" + (f"_{GROUPED}" if GROUPED else "")
+    np.savez(OUT / f"{stem}.npz",
+             years=np.array(YEARS),
+             agg=bs["Network"]["agg"], med=bs["Network"]["med"],
+             burke_agg=bs["Burke"]["agg"],
+             agg_point=res["Network"]["ensemble"]["agg"][0],
+             **{f"reg_{r}": bs["Network"]["reg"][r] for r in bs["Network"]["reg"]})
+    print(f"  -> {OUT / (stem + '.npz')}  (draws x years)")
     if sid != "ssp585":
         print(f"\n  -> {OUT/('projections_cmip6_regions_2100' + tag + '.csv')}")
         return glob_out
@@ -492,7 +561,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--scenarios", nargs="*", default=list(SCENARIOS),
                     choices=list(SCENARIOS))
+    ap.add_argument("--grouped", choices=["regional", "income"],
+                    help="use a grouped bootstrap: each country gets its own "
+                         "group's surface, draws stay coupled across groups")
+    ap.add_argument("--group-boot", help="grouped bootstrap run directory")
     a = ap.parse_args()
+
+    global GROUPED, GBOOT
+    GROUPED = a.grouped
+    if GROUPED:
+        if not a.group_boot:
+            raise SystemExit("--grouped needs --group-boot")
+        GBOOT = Path(a.group_boot)
+        if not (GBOOT / "bootstrap_surfaces.npy").exists():
+            raise SystemExit(f"no bootstrap_surfaces.npy in {GBOOT}")
 
     out = {sid: run_scenario(sid) for sid in a.scenarios}
 

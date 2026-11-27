@@ -229,7 +229,8 @@ _CTX = {}
 
 def _init_worker(nodes, cfg_dict, growth, precip, temp, pred_input,
                  grid_shape, fit_kw, n_inits, scheme, block_len, Yhat, Uhat,
-                 stratified=False, pin_reference=False):
+                 stratified=False, pin_reference=False, groups=None,
+                 warm_start=None):
     """Pool initializer: stash the shared, read-only context once per worker
     (spawn pickles these args n_process times, not per replication)."""
     global _CTX
@@ -237,7 +238,8 @@ def _init_worker(nodes, cfg_dict, growth, precip, temp, pred_input,
                 temp=temp, pred_input=pred_input, grid_shape=grid_shape,
                 fit_kw=fit_kw, n_inits=n_inits, scheme=scheme,
                 block_len=block_len, Yhat=Yhat, Uhat=Uhat,
-                stratified=stratified, pin_reference=pin_reference)
+                stratified=stratified, pin_reference=pin_reference,
+                groups=groups, warm_start=warm_start)
 
 
 def _fit_one_init(node, g, p, t, seed):
@@ -252,6 +254,17 @@ def _fit_one_init(node, g, p, t, seed):
     factory.country_map = None
     factory.Depth = len(node)
     factory.get_model()
+
+    # Warm start. Forty initialisations on the unresampled sample converge to
+    # losses within 0.3% of each other yet give cross-sections that differ by
+    # 0.12 at 30 C, against 0.18 for the whole cluster bootstrap. Two thirds of
+    # the band was therefore the optimiser choosing among equally good fits, not
+    # countries being resampled. Starting every draw from the point estimate
+    # removes that component, so the band answers the question it is meant to:
+    # how far does the surface move when the sample of countries changes.
+    # The cost is that the band conditions on one basin of attraction.
+    if _CTX["warm_start"]:
+        factory.load_params(_CTX["warm_start"])
 
     fk = _CTX["fit_kw"]
     factory.fit(lr=fk["lr"], min_delta=fk["min_delta"], patience=fk["patience"],
@@ -268,16 +281,30 @@ def _fit_one_init(node, g, p, t, seed):
     if not np.isfinite(best_loss):
         raise RuntimeError(f"non-finite best loss: {best_loss}")
 
-    Z = factory.model_visual.predict([_CTX["pred_input"]], verbose=0)
-    Z = np.asarray(Z, dtype=np.float32).reshape(_CTX["grid_shape"])
+    # The global model exposes one model_visual; regional and income expose
+    # {group: Model}, one climate head per group. Stack the groups on a leading
+    # axis in the order the data dict defines, so the surface axis order matches
+    # the `groups` array saved with the bands.
+    mv = factory.model_visual
+    if isinstance(mv, dict):
+        keys = _CTX["groups"] or list(mv.keys())
+        cell = _CTX["grid_shape"][-2:]
+        Z = np.stack([
+            np.asarray(mv[k].predict([_CTX["pred_input"]], verbose=0),
+                       dtype=np.float32).reshape(cell)
+            for k in keys], axis=0)
+        wts = [np.asarray(w, dtype=np.float32)
+               for k in keys for w in mv[k].get_weights()]
+    else:
+        Z = np.asarray(mv.predict([_CTX["pred_input"]], verbose=0),
+                       dtype=np.float32).reshape(_CTX["grid_shape"])
+        # Keep the climate sub-network's weights as well as the surface: the
+        # surface alone cannot answer whether the hidden units specialise the
+        # same way in every draw.
+        wts = [np.asarray(w, dtype=np.float32) for w in mv.get_weights()]
+
     if not np.all(np.isfinite(Z)):
         raise RuntimeError("predicted surface contains non-finite values")
-
-    # Keep the climate sub-network's weights as well as the surface: the surface
-    # alone cannot answer whether the hidden units specialise the same way in
-    # every draw (one unit loading on temperature, the other on precipitation).
-    wts = [np.asarray(w, dtype=np.float32)
-           for w in factory.model_visual.get_weights()]
 
     return best_loss, int(len(losses)), Z, wts
 
@@ -457,9 +484,27 @@ def main(cfg: DictConfig):
     pred_input, T_grid, P_grid = create_pred_input(
         mc=False, mean_T=mean_T, std_T=std_T, mean_P=mean_P, std_P=std_P,
         precip_capped=True, t_max=surface_t_max)
-    grid_shape = T_grid.shape
-    print(f"surface grid: T in [0, {T_grid[0, -1]:.4f}] with {grid_shape[1]} points, "
-          f"P in [{P_grid[0, 0]:.2f}, {P_grid[-1, 0]:.2f}] with {grid_shape[0]} points")
+    groups = list(growth.keys()) if stratified else None
+    grid_shape = ((len(groups),) + T_grid.shape) if stratified else T_grid.shape
+    print(f"surface grid: T in [0, {T_grid[0, -1]:.4f}] with {T_grid.shape[1]} points, "
+          f"P in [{P_grid[0, 0]:.2f}, {P_grid[-1, 0]:.2f}] with {P_grid.shape[0]} points")
+    if groups:
+        print(f"surface axis 0 is the group: {groups}")
+
+    warm_start = None
+    if bool(boot.get("warm_start", False)):
+        if not boot.run_dir:
+            raise SystemExit("bootstrap.warm_start needs bootstrap.run_dir")
+        warm_start = str(Path(boot.run_dir) / "parameters" / f"{nodes[0]}.weights.h5")
+        if not Path(warm_start).exists():
+            raise SystemExit(f"warm_start weights not found: {warm_start}")
+        if len(nodes) > 1:
+            raise SystemExit("warm_start supports one node at a time")
+        if n_inits != 1:
+            print(f"warm_start: forcing n_inits 1 (was {n_inits}); every init would "
+                  f"start from the same point")
+            n_inits = 1
+        print(f"warm start from {warm_start}")
 
     cfg_dict = OmegaConf.to_container(inst, resolve=True)
     fit_kw = dict(lr=float(inst.lr), min_delta=float(inst.min_delta),
@@ -490,7 +535,7 @@ def main(cfg: DictConfig):
 
     init_args = (nodes, cfg_dict, growth, precip, temp, pred_input,
                  grid_shape, fit_kw, n_inits, scheme, block_len, Yhat, Uhat,
-                 stratified, pin_reference)
+                 stratified, pin_reference, groups, warm_start)
     done = 0
     with mp.Pool(processes=n_proc, initializer=_init_worker, initargs=init_args) as pool:
         for rep, draw, countries, Z, wflat, wshapes, rows in pool.imap_unordered(_run_rep, tasks):
@@ -510,7 +555,8 @@ def main(cfg: DictConfig):
             status_rows.extend(rows)
             done += 1
             if done % report_every == 0 or done == n_boot:
-                ok = int(np.isfinite(surfaces).all(axis=(-2, -1)).sum())
+                ok = int(np.isfinite(surfaces).all(
+                    axis=tuple(range(2, surfaces.ndim))).sum())
                 total = done * n_nodes
                 print(f"  {done}/{n_boot} replications done "
                       f"({ok}/{total} node fits ok, "
@@ -519,7 +565,7 @@ def main(cfg: DictConfig):
     # Pointwise bands (raw and mean-centered at the sample-mean grid cell).
     ti = int(np.argmin(np.abs(T_grid[0, :] - mean_T)))
     pi = int(np.argmin(np.abs(P_grid[:, 0] - mean_P)))
-    centered = surfaces - surfaces[:, :, pi, ti][:, :, None, None]
+    centered = surfaces - surfaces[..., pi, ti][..., None, None]
 
     mean_r, med_r, lo_r, hi_r = _nan_bands(surfaces, axis=0)
     mean_c, med_c, lo_c, hi_c = _nan_bands(centered, axis=0)
@@ -544,6 +590,7 @@ def main(cfg: DictConfig):
     )
     np.savez(run_dir / "bootstrap_bands.npz",
              nodes=np.array([str(n) for n in nodes], dtype=object),
+             groups=np.array([str(g) for g in (groups or [])], dtype=object),
              T=T_grid, P=P_grid,
              mean_by_node=mean_r, median_by_node=med_r,
              lo_by_node=lo_r, hi_by_node=hi_r,
@@ -557,7 +604,7 @@ def main(cfg: DictConfig):
              center_idx=np.array([pi, ti]),
              scheme=np.array(scheme), block_len=np.array(int(block_len)))
 
-    ok_mask = np.isfinite(surfaces).all(axis=(-2, -1))
+    ok_mask = np.isfinite(surfaces).all(axis=tuple(range(2, surfaces.ndim)))
     ok_count = int(ok_mask.sum())
     total_count = int(n_boot * n_nodes)
     print(f"Successful node fits: {ok_count}/{total_count}")
